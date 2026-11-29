@@ -31,7 +31,7 @@ namespace Oxide.Plugins
     ///   Punishments, Checks, Audio, CUI Overlays, Reports & Player Commands,
     ///   RCON, Player Hooks & Chat, Integrations.
     /// </summary>
-    [Info("Overpanel", "Gooseoma", "1.5.5")]
+    [Info("Overpanel", "Gooseoma", "1.5.10")]
     [Description("Administrative panel integration for Rust servers")]
     public class Overpanel : RustPlugin
     {
@@ -178,16 +178,34 @@ namespace Oxide.Plugins
             return string.IsNullOrWhiteSpace(hostname) ? "Rust Server" : hostname;
         }
 
+        private static string NormalizeIp(string endpoint)
+        {
+            if (string.IsNullOrWhiteSpace(endpoint)) return null;
+            string host = endpoint.Trim();
+            if (host.StartsWith("["))
+            {
+                int end = host.IndexOf(']');
+                if (end < 0) return null;
+                host = host.Substring(1, end - 1);
+            }
+            else if (host.IndexOf(':') >= 0 && host.IndexOf(':') == host.LastIndexOf(':'))
+                host = host.Substring(0, host.IndexOf(':'));
+
+            if (!System.Net.IPAddress.TryParse(host, out var ip)) return null;
+            if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+            return ip.ToString();
+        }
+
         internal string GetPlayerIp(BasePlayer player)
         {
-            return player?.net?.connection?.ipaddress?.Split(':')[0] ?? "";
+            return NormalizeIp(player?.net?.connection?.ipaddress) ?? "";
         }
 
         #endregion
 
         #region Configuration
 
-        internal const string PLUGIN_VERSION = "1.5.5";
+        internal const string PLUGIN_VERSION = "1.5.10";
 
         internal PluginConfig _config;
 
@@ -207,6 +225,9 @@ namespace Oxide.Plugins
 
             [JsonProperty("Auto Mute Duration On Warns (seconds)")]
             public int AutoMuteDurationSeconds { get; set; } = 36000;
+
+            public bool ShowAppealDetails { get; set; } = true;
+            public int WarnDays { get; set; } = 14;
 
             [JsonProperty("Appeal Service Name")]
             public string AppealServiceName { get; set; } = "";
@@ -271,6 +292,8 @@ namespace Oxide.Plugins
                 case "avatar_steamid":     _config.AvatarSteamId = value?.ToString(); break;
                 case "default_mute_min":   if (int.TryParse(value?.ToString(), out var muteMin)) _config.DefaultMuteDurationMinutes = muteMin; break;
                 case "max_warns":          if (int.TryParse(value?.ToString(), out var maxWarns)) _config.MaxWarningsBeforeMute = maxWarns; break;
+                case "warn_days": if (int.TryParse(value?.ToString(), out var days) && days >= 1 && days <= 30) _config.WarnDays = days; break;
+                case "show_appeal": if (bool.TryParse(value?.ToString(), out var show)) _config.ShowAppealDetails = show; break;
                 case "appeal_name":        _config.AppealServiceName = value?.ToString(); break;
                 case "appeal_url":         _config.AppealServiceUrl = value?.ToString(); break;
                 // Панельная настройка сервера, а не файловый конфиг — в _config не пишем
@@ -941,6 +964,8 @@ namespace Oxide.Plugins
                 case "punishment.ban":    HandleActionBan(msg);        break;
                 case "punishment.mute":   HandleActionMute(msg);       break;
                 case "punishment.warn":   HandleActionWarn(msg);       break;
+                case "punishment.bans.sync": SyncActiveBans(msg); break;
+                case "punishment.receipt": HandlePunishmentReceipt(msg); break;
                 case "punishment.revoke": HandleActionRevoke(msg);     break;
 
                 case "check.start":       HandleActionCheckStart(msg); break;
@@ -1307,6 +1332,7 @@ namespace Oxide.Plugins
 
         internal class MuteData
         {
+            public string Reference { get; set; }
             public string Reason    { get; set; }
             public DateTime Expires { get; set; }
             public HashSet<string> Channels { get; set; } = new HashSet<string> { "Global" };
@@ -1314,9 +1340,11 @@ namespace Oxide.Plugins
 
         internal class WarnEntry
         {
+            public string Reference { get; set; }
             public string Reason     { get; set; }
             public string AdminTitle { get; set; }
             public DateTime IssuedAt { get; set; }
+            public DateTime Expires { get; set; }
         }
 
         // ── Бан ──────────────────────────────────────────────────────
@@ -1325,10 +1353,14 @@ namespace Oxide.Plugins
         // с ним бывают траблы (десинхронизация со steam-ban-листом, зависимость от
         // движка). Проверяем сами в CanClientLogin и кикаем с понятной причиной.
 
-        private Dictionary<ulong, BanData> _bannedPlayers = new Dictionary<ulong, BanData>();
+        private Dictionary<string, BanData> _bannedPlayers = new Dictionary<string, BanData>();
 
         internal class BanData
         {
+            public string SteamId { get; set; }
+            public string Ip { get; set; }
+            public string ReferenceId { get; set; }
+            public string LocalEvent { get; set; }
             public string Reason       { get; set; }
             public string AdminSteamId { get; set; }
             public string AdminTitle   { get; set; }
@@ -1341,11 +1373,13 @@ namespace Oxide.Plugins
             try
             {
                 _bannedPlayers = Interface.Oxide.DataFileSystem
-                    .ReadObject<Dictionary<ulong, BanData>>("Overpanel/bans") ?? new Dictionary<ulong, BanData>();
+                    .ReadObject<Dictionary<string, BanData>>("Overpanel/bans") ?? new Dictionary<string, BanData>();
+                foreach (var entry in _bannedPlayers)
+                    if (entry.Value.SteamId == null) entry.Value.SteamId = entry.Key; // Legacy files used the SteamID as key.
             }
             catch
             {
-                _bannedPlayers = new Dictionary<ulong, BanData>();
+                _bannedPlayers = new Dictionary<string, BanData>();
             }
         }
 
@@ -1354,29 +1388,116 @@ namespace Oxide.Plugins
             Interface.Oxide.DataFileSystem.WriteObject("Overpanel/bans", _bannedPlayers);
         }
 
-        private static string FormatUnbanDate(DateTime expires)
+        private void SyncActiveBans(JObject msg)
         {
-            return expires == DateTime.MaxValue
-                ? "никогда (перманентный бан)"
-                : expires.ToLocalTime().ToString("dd.MM.yyyy HH:mm", CultureInfo.InvariantCulture);
+            if (!(msg["bans"] is JArray rows)) return;
+            var next = new Dictionary<string, BanData>();
+            // Keep legacy and locally issued bans until the panel has acknowledged them.
+            foreach (var entry in _bannedPlayers)
+                if (entry.Value.ReferenceId == null && entry.Value.Expires > DateTime.UtcNow)
+                    next[entry.Key] = entry.Value;
+
+            foreach (var row in rows)
+            {
+                string reference = (string)row["reference_id"], steamId = (string)row["target_steamid"];
+                if (string.IsNullOrEmpty(reference) || string.IsNullOrEmpty(steamId)) continue;
+                var localEvent = (string)row["local_event"];
+                _bannedPlayers.TryGetValue(reference, out var previous);
+                if (localEvent != null && next.TryGetValue(localEvent, out var pending))
+                {
+                    previous = pending;
+                    next.Remove(localEvent);
+                }
+                var admin = (string)row["admin_steamid"];
+                next[reference] = new BanData
+                {
+                    SteamId = steamId, ReferenceId = reference, LocalEvent = localEvent,
+                    Ip = previous?.Ip ?? NormalizeIp((string)row["target_ip"]),
+                    AdminSteamId = admin, AdminTitle = (string)row["admin_title"],
+                    AdminName = previous?.AdminName ?? ResolveAdminName(admin) ?? admin,
+                    Reason = (string)row["reason"],
+                    Expires = ((DateTime?)row["expires_at"])?.ToUniversalTime() ?? DateTime.MaxValue,
+                };
+            }
+            _bannedPlayers = next;
+            SaveBans();
+            foreach (var player in BasePlayer.activePlayerList.ToArray())
+            {
+                var ban = FindBan(player.UserIDString, NormalizeIp(player.net?.connection?.ipaddress));
+                if (ban != null) player.Kick(BanMessage(ban));
+            }
         }
 
-        /// <summary>Блокирует подключение забаненному игроку до захода в мир — стандартный Oxide-хук.</summary>
+        private BanData FindBan(string steamId, string ip)
+        {
+            var now = DateTime.UtcNow;
+            var ban = _bannedPlayers.Values.FirstOrDefault(b => b.SteamId == steamId && b.Expires > now);
+            if (ban != null && ban.Ip == null && ip != null)
+            {
+                ban.Ip = ip;
+                SaveBans();
+            }
+            return ban ?? (ip == null ? null : _bannedPlayers.Values.FirstOrDefault(b => b.Ip == ip && b.Expires > now));
+        }
+
         object CanClientLogin(Network.Connection connection)
         {
-            if (connection == null || !ulong.TryParse(connection.userid.ToString(), out var uid)) return null;
-            if (!_bannedPlayers.TryGetValue(uid, out var ban)) return null;
+            if (connection == null) return null;
+            var ban = FindBan(connection.userid.ToString(), NormalizeIp(connection.ipaddress));
+            return ban == null ? null : BanMessage(ban);
+        }
 
-            if (ban.Expires != DateTime.MaxValue && ban.Expires <= DateTime.UtcNow)
+        private string PunishmentActor(string steamId, string title, JObject notice)
+        {
+            var name = (string)notice?["admin_name"] ?? ResolveAdminName(steamId);
+            return ((title ?? "Администратор") + " " + name).Trim();
+        }
+
+        private string Appeal(string actor, string reason, string reference)
+        {
+            if (!_config.ShowAppealDetails) return "";
+            var idLine = string.IsNullOrEmpty(reference) ? "" : $"\nID наказания: {reference}";
+            return $"\nДанные для жалобы:\nАдминистратор: {actor}\nПричина: {reason}{idLine}";
+        }
+
+        private string BanMessage(BanData ban)
+        {
+            var actor = (ban.AdminTitle + " " + ban.AdminName).Trim();
+            var remaining = ban.Expires == DateTime.MaxValue ? 0 : Math.Max(1, (int)(ban.Expires - DateTime.UtcNow).TotalSeconds);
+            return $"{actor} заблокировал вас ({FormatDuration(remaining)}). Причина: {ban.Reason}."
+                + Appeal(ban.AdminName ?? actor, ban.Reason, ban.ReferenceId);
+        }
+
+        private void HandlePunishmentReceipt(JObject msg)
+        {
+            var reference = (string)msg["reference_id"];
+            if (string.IsNullOrEmpty(reference) || !ulong.TryParse((string)msg["target_steamid"], out var uid)) return;
+            var player = BasePlayer.FindByID(uid);
+            if ((string)msg["punishment_type"] == "ban")
             {
-                _bannedPlayers.Remove(uid);
+                var localEvent = (string)msg["local_event"];
+                if (localEvent == null || !_bannedPlayers.TryGetValue(localEvent, out var ban) || ban.SteamId != uid.ToString()) return;
+                _bannedPlayers.Remove(localEvent);
+                _bannedPlayers[reference] = ban;
+                ban.ReferenceId = reference;
+                if (ban.Ip == null) ban.Ip = NormalizeIp((string)msg["target_ip"]);
                 SaveBans();
-                return null;
+                if (ban.Expires > DateTime.UtcNow && player != null && player.IsConnected) player.Kick(BanMessage(ban));
             }
-
-            var title = string.IsNullOrEmpty(ban.AdminTitle) ? "Администратор" : ban.AdminTitle;
-            var name = string.IsNullOrEmpty(ban.AdminName) ? "" : $" {ban.AdminName}";
-            return $"{title}{name} заблокировал вас по причине {ban.Reason}. Дата разбана: {FormatUnbanDate(ban.Expires)}";
+            else
+            {
+                var localEvent = (string)msg["local_event"];
+                if (localEvent != null && (string)msg["punishment_type"] == "mute" &&
+                    _mutedPlayers.TryGetValue(uid, out var mute) && mute.Reference == localEvent)
+                    mute.Reference = reference;
+                if (localEvent != null && (string)msg["punishment_type"] == "warn" && _playerWarns.TryGetValue(uid, out var warnings))
+                {
+                    var warning = warnings.Find(w => w.Reference == localEvent);
+                    if (warning != null) warning.Reference = reference;
+                }
+                if (_config.ShowAppealDetails && player != null)
+                    SendReply(player, $"[Overpanel] ID наказания ({(string)msg["reason"]}): {reference}");
+            }
         }
 
         /// <summary>Бан от администратора, находящегося в игре.</summary>
@@ -1400,46 +1521,50 @@ namespace Oxide.Plugins
         /// во время проверки — isRemote: false по умолчанию, о них панель ещё не
         /// знает, событие обязано уйти).
         /// </summary>
-        internal void ApplyBanRemote(string targetSteamId, string adminSteamId, string adminTitle, string reason, int duration, bool showAvatar = false, bool isRemote = false)
+        internal void ApplyBanRemote(string targetSteamId, string adminSteamId, string adminTitle, string reason, int duration, bool showAvatar = false, bool isRemote = false, string knownTargetName = null, JObject notice = null)
         {
-            var target = BasePlayer.Find(targetSteamId);
-            var targetName = target?.displayName ?? targetSteamId;
+            var targetName = ResolvePunishmentTargetName(targetSteamId, knownTargetName);
 
-            ExecuteBan(targetSteamId, targetName, adminSteamId, adminTitle, reason, duration, showAvatar, isRemote);
+            ExecuteBan(targetSteamId, targetName, adminSteamId, adminTitle, reason, duration, showAvatar, isRemote, notice);
         }
 
         private void ExecuteBan(string targetSteamId, string targetName, string adminSteamId,
-                                string adminTitle, string reason, int duration, bool showAvatar = false, bool isRemote = false)
+                                string adminTitle, string reason, int duration, bool showAvatar = false, bool isRemote = false, JObject notice = null)
         {
-            if (ulong.TryParse(targetSteamId, out var targetUid))
+            if (!ulong.TryParse(targetSteamId, out var targetUid)) return;
+            var target = BasePlayer.FindByID(targetUid);
+            var ban = new BanData
             {
-                _bannedPlayers[targetUid] = new BanData
-                {
-                    Reason       = reason,
-                    AdminSteamId = adminSteamId,
-                    AdminTitle   = adminTitle,
-                    AdminName    = ResolveAdminName(adminSteamId),
-                    Expires      = duration > 0 ? DateTime.UtcNow.AddSeconds(duration) : DateTime.MaxValue,
-                };
-                SaveBans();
-            }
-
-            var target = BasePlayer.Find(targetSteamId);
+                SteamId = targetSteamId, Reason = reason,
+                AdminSteamId = adminSteamId,
+                AdminTitle = adminTitle ?? "Администратор",
+                AdminName = (string)notice?["admin_name"] ?? ResolveAdminName(adminSteamId) ?? adminSteamId,
+                ReferenceId = (string)notice?["reference_id"],
+                LocalEvent = isRemote ? null : Guid.NewGuid().ToString("N"),
+                Ip = NormalizeIp(target?.net?.connection?.ipaddress) ?? NormalizeIp((string)notice?["target_ip"]),
+                Expires = duration > 0 ? DateTime.UtcNow.AddSeconds(duration) : DateTime.MaxValue,
+            };
+            var key = ban.ReferenceId ?? ban.LocalEvent ?? targetSteamId;
+            _bannedPlayers[key] = ban;
+            SaveBans();
             if (target != null)
             {
                 SyncBanToIQBanSystem(target, reason, duration);
-                var title = string.IsNullOrEmpty(adminTitle) ? "Администратор" : adminTitle;
-                var nick = ResolveAdminName(adminSteamId);
-                var nickPart = string.IsNullOrEmpty(nick) ? "" : $" {nick}";
-                target.Kick($"{title}{nickPart} заблокировал вас по причине {reason}. " +
-                            $"Дата разбана: {FormatUnbanDate(duration > 0 ? DateTime.UtcNow.AddSeconds(duration) : DateTime.MaxValue)}");
+                // Give the panel time to return the reference for an in-game ban.
+                // Login enforcement above already applies while the receipt is pending.
+                if (isRemote || !_wsAuthed) target.Kick(BanMessage(ban));
+                else timer.Once(2f, () =>
+                {
+                    if (target != null && target.IsConnected && _bannedPlayers.TryGetValue(key, out var current) && current == ban)
+                        target.Kick(BanMessage(ban));
+                });
             }
 
             IncrementAdminStat(adminSteamId, "bans");
             IncrementRecap("bans");
 
-            ChatAlert($"<color=#FF4444>БАН:</color> {targetName} заблокирован " +
-                      $"<color=#66ff66>{GetActorPhrase(adminSteamId, adminTitle)}</color>. Причина: {reason}" +
+            ChatAlert($"<color=#FF4444>БАН:</color> {targetName}. Выдал: " +
+                      $"<color=#66ff66>{PunishmentActor(adminSteamId, adminTitle, notice)}</color>. Причина: {reason}" +
                       (duration > 0 ? $" ({FormatDuration(duration)})" : " (навсегда)"),
                       showAvatar ? adminSteamId : null);
 
@@ -1448,6 +1573,9 @@ namespace Oxide.Plugins
             SendEvent("punishment.issued", new Dictionary<string, object>
             {
                 ["type"]           = "ban",
+                ["local_event"]    = ban.LocalEvent,
+                ["target_ip"]      = ban.Ip,
+                ["expires_at"]     = duration > 0 ? ban.Expires.ToString("o") : null,
                 ["target_steamid"] = targetSteamId,
                 ["target_name"]    = targetName,
                 ["admin_steamid"]  = adminSteamId,
@@ -1473,21 +1601,21 @@ namespace Oxide.Plugins
         }
 
         internal void ApplyMuteRemote(string targetSteamId, string adminSteamId, string adminTitle, string reason,
-                                      int durationSeconds, HashSet<string> channels, bool showAvatar = false)
+                                      int durationSeconds, HashSet<string> channels, bool showAvatar = false, string knownTargetName = null, JObject notice = null)
         {
-            var target = BasePlayer.Find(targetSteamId);
-            var targetName = target?.displayName ?? targetSteamId;
+            var targetName = ResolvePunishmentTargetName(targetSteamId, knownTargetName);
 
-            ExecuteMute(targetSteamId, targetName, adminSteamId, adminTitle, reason, durationSeconds, channels, showAvatar, isRemote: true);
+            ExecuteMute(targetSteamId, targetName, adminSteamId, adminTitle, reason, durationSeconds, channels, showAvatar, isRemote: true, notice: notice);
         }
 
         private void ExecuteMute(string targetSteamId, string targetName, string adminSteamId,
-                                 string adminTitle, string reason, int durationSeconds, HashSet<string> channels, bool showAvatar = false, bool isRemote = false)
+                                 string adminTitle, string reason, int durationSeconds, HashSet<string> channels, bool showAvatar = false, bool isRemote = false, JObject notice = null)
         {
             if (!ulong.TryParse(targetSteamId, out var uid)) return;
 
             var muteData = new MuteData
             {
+                Reference = isRemote ? (string)notice?["reference_id"] : Guid.NewGuid().ToString("N"),
                 Reason   = reason,
                 Expires  = durationSeconds > 0 ? DateTime.UtcNow.AddSeconds(durationSeconds) : DateTime.MaxValue,
                 Channels = channels ?? new HashSet<string> { "Global" },
@@ -1501,15 +1629,17 @@ namespace Oxide.Plugins
                 if (HasIntegration("IQChat"))
                     SyncMuteToIQChat(target, muteData);
 
-                SendReply(target, $"[Overpanel] Вы замучены [{string.Join("/", muteData.Channels)}]. Причина: {reason}");
+                var actor = PunishmentActor(adminSteamId, adminTitle, notice);
+                SendReply(target, $"[Overpanel] Вы получили мут ({FormatDuration(durationSeconds)}) от {actor}. Причина: {reason}."
+                    + Appeal(actor, reason, (string)notice?["reference_id"]));
             }
 
             if (!string.IsNullOrEmpty(adminSteamId))
                 IncrementAdminStat(adminSteamId, "mutes");
             IncrementRecap("mutes");
 
-            ChatAlert($"<color=#FFAA00>МУТ:</color> {targetName} замучен " +
-                      $"<color=#66ff66>{GetActorPhrase(adminSteamId, adminTitle)}</color>. Причина: {reason}" +
+            ChatAlert($"<color=#FFAA00>МУТ:</color> {targetName}. Выдал: " +
+                      $"<color=#66ff66>{PunishmentActor(adminSteamId, adminTitle, notice)}</color>. Причина: {reason}" +
                       (durationSeconds > 0 ? $" ({FormatDuration(durationSeconds)})" : " (навсегда)"),
                       showAvatar ? adminSteamId : null);
 
@@ -1518,6 +1648,7 @@ namespace Oxide.Plugins
             SendEvent("punishment.issued", new Dictionary<string, object>
             {
                 ["type"]           = "mute",
+                ["local_event"]    = muteData.Reference,
                 ["target_steamid"] = targetSteamId,
                 ["target_name"]    = targetName,
                 ["admin_steamid"]  = adminSteamId,
@@ -1555,27 +1686,31 @@ namespace Oxide.Plugins
             ExecuteWarn(target.UserIDString, target.displayName, admin.UserIDString, adminTitle, reason);
         }
 
-        internal void ApplyWarnRemote(string targetSteamId, string adminSteamId, string adminTitle, string reason)
+        internal void ApplyWarnRemote(string targetSteamId, string adminSteamId, string adminTitle, string reason, string knownTargetName = null, JObject notice = null)
         {
-            var target = BasePlayer.Find(targetSteamId);
-            var targetName = target?.displayName ?? targetSteamId;
+            var targetName = ResolvePunishmentTargetName(targetSteamId, knownTargetName);
 
-            ExecuteWarn(targetSteamId, targetName, adminSteamId, adminTitle, reason, isRemote: true);
+            ExecuteWarn(targetSteamId, targetName, adminSteamId, adminTitle, reason, isRemote: true, notice: notice);
         }
 
         private void ExecuteWarn(string targetSteamId, string targetName, string adminSteamId,
-                                 string adminTitle, string reason, bool isRemote = false)
+                                 string adminTitle, string reason, bool isRemote = false, JObject notice = null)
         {
             if (!ulong.TryParse(targetSteamId, out var uid)) return;
 
             if (!_playerWarns.ContainsKey(uid))
                 _playerWarns[uid] = new List<WarnEntry>();
 
+            var days = (int?)notice?["warn_days"] ?? _config.WarnDays;
+            _playerWarns[uid].RemoveAll(w => w.Expires <= DateTime.UtcNow);
+            var warnReference = isRemote ? (string)notice?["reference_id"] : Guid.NewGuid().ToString("N");
             _playerWarns[uid].Add(new WarnEntry
             {
+                Reference  = warnReference,
                 Reason     = reason,
                 AdminTitle = adminTitle,
                 IssuedAt   = DateTime.UtcNow,
+                Expires    = DateTime.UtcNow.AddDays(days),
             });
 
             var warnCount = _playerWarns[uid].Count;
@@ -1583,19 +1718,24 @@ namespace Oxide.Plugins
             var target = BasePlayer.Find(targetSteamId);
             if (target != null)
             {
-                SendReply(target, $"[Overpanel] Вы получили предупреждение " +
-                                  $"({warnCount}/{_config.MaxWarningsBeforeMute}). Причина: {reason}");
+                var actor = PunishmentActor(adminSteamId, adminTitle, notice);
+                SendReply(target, $"[Overpanel] {actor} выдал вам предупреждение. Причина: {reason}. Срок: {days} д."
+                    + Appeal(actor, reason, (string)notice?["reference_id"]));
             }
 
             if (!string.IsNullOrEmpty(adminSteamId))
                 IncrementAdminStat(adminSteamId, "warns");
             IncrementRecap("warns");
 
+            ChatAlert($"Предупреждение: {targetName}. Выдал: {PunishmentActor(adminSteamId, adminTitle, notice)}. Причина: {reason}. Срок: {days} д.");
+
             if (!isRemote)
             {
                 SendEvent("punishment.issued", new Dictionary<string, object>
                 {
                     ["type"]           = "warn",
+                    ["local_event"]    = warnReference,
+                    ["duration"]       = days * 86400,
                     ["target_steamid"] = targetSteamId,
                     ["target_name"]    = targetName,
                     ["admin_steamid"]  = adminSteamId,
@@ -1609,6 +1749,7 @@ namespace Oxide.Plugins
             {
                 _playerWarns.Remove(uid);
 
+                if (isRemote) return; // Panel-issued warnings are escalated by the backend.
                 ExecuteMute(targetSteamId, targetName, null, "Система",
                     $"Автоматический мут: {_config.MaxWarningsBeforeMute} предупреждения",
                     _config.AutoMuteDurationSeconds,
@@ -1688,6 +1829,15 @@ namespace Oxide.Plugins
 
         // ── WS-обработчики (панель → наказание) ──────────────────────
 
+        private string ResolvePunishmentTargetName(string steamId, string knownName = null)
+        {
+            var target = BasePlayer.Find(steamId);
+            if (target == null && ulong.TryParse(steamId, out var uid))
+                target = BasePlayer.FindSleeping(uid);
+            if (!string.IsNullOrWhiteSpace(target?.displayName)) return target.displayName;
+            return string.IsNullOrWhiteSpace(knownName) ? steamId : knownName;
+        }
+
         private void HandleActionBan(JObject msg)
         {
             var targetId   = msg["target_steamid"]?.ToString();
@@ -1699,7 +1849,7 @@ namespace Oxide.Plugins
 
             if (string.IsNullOrEmpty(targetId)) return;
 
-            ApplyBanRemote(targetId, adminId, adminTitle, reason, duration, showAvatar, isRemote: true);
+            ApplyBanRemote(targetId, adminId, adminTitle, reason, duration, showAvatar, isRemote: true, knownTargetName: msg["target_name"]?.ToString(), notice: msg);
         }
 
         private void HandleActionMute(JObject msg)
@@ -1715,7 +1865,7 @@ namespace Oxide.Plugins
 
             if (string.IsNullOrEmpty(targetId)) return;
 
-            ApplyMuteRemote(targetId, adminId, adminTitle, reason, duration, new HashSet<string>(channels), showAvatar);
+            ApplyMuteRemote(targetId, adminId, adminTitle, reason, duration, new HashSet<string>(channels), showAvatar, knownTargetName: msg["target_name"]?.ToString(), notice: msg);
         }
 
         private void HandleActionWarn(JObject msg)
@@ -1727,7 +1877,7 @@ namespace Oxide.Plugins
 
             if (string.IsNullOrEmpty(targetId)) return;
 
-            ApplyWarnRemote(targetId, adminId, adminTitle, reason);
+            ApplyWarnRemote(targetId, adminId, adminTitle, reason, knownTargetName: msg["target_name"]?.ToString(), notice: msg);
         }
 
         /// <summary>Снятие наказания (панель → сервер). Часть единой системы наказаний,
@@ -1741,6 +1891,8 @@ namespace Oxide.Plugins
 
             if (type == "mute" && ulong.TryParse(targetId, out var uid))
             {
+                var reference = (string)msg["reference_id"];
+                if (!_mutedPlayers.TryGetValue(uid, out var mute) || (reference != null && reference != mute.Reference)) return;
                 _mutedPlayers.Remove(uid);
                 var player = BasePlayer.FindByID(uid);
                 if (player != null)
@@ -1748,12 +1900,17 @@ namespace Oxide.Plugins
             }
             else if (type == "ban" && ulong.TryParse(targetId, out var buid))
             {
-                _bannedPlayers.Remove(buid);
+                var reference = (string)msg["reference_id"];
+                if (reference != null) _bannedPlayers.Remove(reference);
+                _bannedPlayers.Remove(targetId); // Legacy SteamID-keyed ban.
                 SaveBans();
             }
             else if (type == "warn" && ulong.TryParse(targetId, out var wuid))
             {
-                _playerWarns.Remove(wuid);
+                var reference = (string)msg["reference_id"];
+                if (!_playerWarns.TryGetValue(wuid, out var warnings)) return;
+                if (reference != null) warnings.RemoveAll(w => w.Reference == reference);
+                if (reference == null || warnings.Count == 0) _playerWarns.Remove(wuid);
             }
         }
 
@@ -4378,6 +4535,84 @@ namespace Oxide.Plugins
 
         // ── Подключение игроков ──────────────────────────────────────
 
+        // The native combatlog queue contains confirmed damage and Rust's actual weapon/ammo labels.
+        // Capture the pair on the next tick so Rust can append the fatal hit before we read it.
+        private const float EncounterIdleSeconds = 60f;
+
+        private static string JournalLabel(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value) || value == "N/A") return null;
+            return value.Length <= 128 ? value : value.Substring(0, 128);
+        }
+
+        private void OnEntityDeath(BaseCombatEntity entity, HitInfo info)
+        {
+            var victim = entity as BasePlayer;
+            var killer = info?.InitiatorPlayer;
+            if (victim == null || killer == null || victim == killer || victim.IsNpc || killer.IsNpc ||
+                victim.net == null || killer.net == null ||
+                victim.UserIDString.Length != 17 || killer.UserIDString.Length != 17) return;
+
+            ulong victimNet = victim.net.ID.Value, killerNet = killer.net.ID.Value, killerId = killer.userID;
+            float deathTime = Time.realtimeSinceStartup;
+            var utc = DateTime.UtcNow;
+            var birth = victim.lifeStory?.timeBorn ?? 0;
+            float lifeStart = birth == 0 ? 0 : deathTime - (float)((utc - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds - birth);
+            var data = new Dictionary<string, object>
+            {
+                ["eventId"] = Guid.NewGuid().ToString("D"),
+                ["killedAt"] = utc.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture),
+                ["killerSteamId"] = killer.UserIDString, ["killerName"] = JournalLabel(killer.displayName) ?? killer.UserIDString,
+                ["victimSteamId"] = victim.UserIDString, ["victimName"] = JournalLabel(victim.displayName) ?? victim.UserIDString,
+                ["weapon"] = JournalLabel(info.Weapon?.GetItem()?.info?.shortname ?? info.WeaponPrefab?.ShortPrefabName),
+                ["ammo"] = JournalLabel(info.ProjectilePrefab?.name),
+                ["distance"] = info.ProjectileDistance > 0 ? info.ProjectileDistance :
+                    Vector3.Distance(killer.transform.position, victim.transform.position),
+                ["firstHitMs"] = null,
+            };
+            if (_acReady == true && !_adminsCache.ContainsKey(killer.UserIDString) && !killer.IsAdmin)
+                data["ac"] = OverPanelAC.Call("ReviewKill", killerId, info.ProjectileID);
+            NextTick(() =>
+            {
+                var history = CombatLog.Get(killerId);
+                var hits = new List<Dictionary<string, object>>();
+                float last = deathTime, first = deathTime;
+                bool hasHit = false;
+                foreach (var e in history.Reverse())
+                {
+                    if (e.time < lifeStart || last - e.time > EncounterIdleSeconds) break;
+                    bool outgoing = e.attacker_id == killerNet && e.target_id == victimNet;
+                    if (!outgoing && !(e.attacker_id == victimNet && e.target_id == killerNet)) continue;
+                    if (e.health_old <= e.health_new || (e.time > deathTime && !(outgoing && e.health_new <= 0 && e.time - deathTime < 1f))) continue;
+                    last = Mathf.Min(e.time, deathTime);
+                    if (outgoing)
+                    {
+                        if (!hasHit && Mathf.Abs(e.time - deathTime) < 1f && e.health_new <= 0)
+                        {
+                            data["weapon"] = JournalLabel(e.weapon) ?? data["weapon"];
+                            data["ammo"] = JournalLabel(e.ammo) ?? data["ammo"];
+                        }
+                        hasHit = true;
+                        first = last;
+                    }
+                    if (hits.Count < 64) hits.Add(new Dictionary<string, object>
+                    {
+                        ["beforeMs"] = Mathf.RoundToInt((deathTime - last) * 1000f),
+                        ["outgoing"] = outgoing, ["weapon"] = JournalLabel(e.weapon),
+                        ["ammo"] = JournalLabel(e.ammo), ["bone"] = JournalLabel(e.bone),
+                        ["distance"] = Mathf.Max(0, e.distance), ["oldHealth"] = e.health_old, ["newHealth"] = e.health_new,
+                    });
+                }
+                // A full circular log may start mid-fight. Do not present an incomplete interval as exact.
+                if (hasHit && (history.Count < ConVar.Server.combatlogsize ||
+                    history.Peek().time < lifeStart || last - history.Peek().time > EncounterIdleSeconds))
+                    data["firstHitMs"] = Mathf.RoundToInt((deathTime - first) * 1000f);
+                hits.Reverse();
+                data["combatLog"] = hits;
+                SendEvent("player.kill", data);
+            });
+        }
+
         void OnPlayerConnected(BasePlayer player)
         {
             var ip = GetPlayerIp(player);
@@ -4473,22 +4708,6 @@ namespace Oxide.Plugins
                 return admin.Name;
             var online = BasePlayer.Find(steamId);
             return online?.displayName;
-        }
-
-        /// <summary>
-        /// Фраза-подлежащее для объявлений о наказании: для оператора панели —
-        /// "оператором панели Ник", для обычного админа — "администратором Ник (Роль)".
-        /// Раньше оператор писался как "администратором gooseoma (Оператор панели)".
-        /// </summary>
-        private string GetActorPhrase(string steamId, string adminTitle)
-        {
-            if (adminTitle == "Оператор панели")
-            {
-                var name = ResolveAdminName(steamId);
-                return string.IsNullOrEmpty(name) ? "оператором панели" : $"оператором панели {name}";
-            }
-
-            return $"администратором {GetAdminLabel(steamId, adminTitle)}";
         }
 
         // ── Админ-чат ────────────────────────────────────────────────
